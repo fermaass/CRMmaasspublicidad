@@ -83,7 +83,7 @@ function ingestLead(db, data) {
     // Se queda con quien ya lo tenía; el gerente se entera (y de quién lo intentó registrar, si fue a mano).
     const owner = ownerName(db, existing.assigned_to);
     const by = data.userId && data.userId !== existing.assigned_to ? ownerName(db, data.userId) : null;
-    notify(db, existing.id, 'duplicado', `${existing.name || lead.name || lead.phone || lead.email} llegó de nuevo por ${LABELS[lead.source] || lead.source}`
+    if (data.notifyDuplicate !== false) notify(db, existing.id, 'duplicado', `${existing.name || lead.name || lead.phone || lead.email} llegó de nuevo por ${LABELS[lead.source] || lead.source}`
       + `${by ? ` (lo registró ${by})` : ''}. ${owner ? `Se quedó con ${owner}, que ya lo atendía.` : 'Sigue sin asignar.'}`);
     return { id: existing.id, created: false };
   }

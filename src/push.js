@@ -48,7 +48,9 @@ function setupPush(db, { send = webpush.sendNotification.bind(webpush) } = {}) {
   // Se manda después de que se guardó todo (fuera de la transacción) y solo si el lead sigue con esa persona:
   // si la operación se deshizo, no sale nada.
   const later = (fn) => setTimeout(() => { fn().catch((err) => console.error('Notificación:', err.message)); }, 50);
+  const hasChats = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'wa_chats'").get());
   const leadInfo = (leadId) => db.prepare(`SELECT l.id, l.assigned_to, COALESCE(l.name, l.phone, l.email) AS name, l.source, l.campaign, c.name AS channel
+      ${hasChats ? ', (SELECT summary FROM wa_chats w WHERE w.lead_id = l.id) AS summary' : ''}
       FROM leads l LEFT JOIN catalog_items c ON c.id = l.channel_id WHERE l.id = ?`).get(leadId);
   const origin = (l) => [{ formulario: 'Formulario', whatsapp: 'WhatsApp', llamada: 'Llamada', otro: 'Otro' }[l.source] || l.source, l.campaign || l.channel].filter(Boolean).join(' · ');
 
@@ -58,7 +60,7 @@ function setupPush(db, { send = webpush.sendNotification.bind(webpush) } = {}) {
     later(async () => {
       const l = leadInfo(leadId);
       if (!l || l.assigned_to !== sellerId) return;
-      await sendTo(sellerId, { title: `Nuevo lead: ${l.name}`, body: `${origin(l)}. Tócalo cuanto antes: entre más rápido, más cierres.`, url: `/?lead=${l.id}`, tag: `lead-${l.id}` });
+      await sendTo(sellerId, { title: `Nuevo lead: ${l.name}`, body: l.summary ? `${origin(l)}. ${l.summary}` : `${origin(l)}. Tócalo cuanto antes: entre más rápido, más cierres.`, url: `/?lead=${l.id}`, tag: `lead-${l.id}` });
     });
   }
   // Llegó un lead y nadie lo tiene: a quienes asignan.

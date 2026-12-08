@@ -10,6 +10,7 @@ function mobileTabs() {
   // El Director arranca en el panel de la semana; Administrador y Gerente lo tienen en lugar de "Números".
   if (can('director')) tabs.push({ view: 'm-panel', label: 'Semana', ico: 'trend' });
   if (sells()) tabs.push({ view: 'today', label: 'Mi día', ico: 'phone' });
+  if (waVisible()) tabs.push({ view: 'whatsapp', label: 'WhatsApp', ico: 'chat' });
   if (canAssign()) tabs.push({ view: 'm-assign', label: 'Asignar', ico: 'inbox' });
   if (can('admin', 'gerente', 'director')) tabs.push({ view: 'm-team', label: 'Equipo', ico: 'users' });
   if (sells() || canAssign() || manages()) tabs.push({ action: 'new', label: 'Lead', ico: 'plus' });

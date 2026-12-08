@@ -121,7 +121,7 @@ const cardTitle = (ico, color, title, sub = '') => `<div class="card-title"><spa
 const ROLE_NAMES = { admin: 'Administrador', gerente: 'Gerente', director: 'Director', operador: 'Asignador', vendedor: 'Vendedor' };
 // Dirigen al equipo: corrigen cualquier lead, reasignan y piden seguimientos (igual que MANAGERS en el servidor).
 const manages = () => can('admin', 'gerente');
-const VIEW_TITLES = { 'm-panel': 'La semana', 'm-assign': 'Asignar', 'm-team': 'Equipo', 'm-numbers': 'Números del mes', today: 'Mi día', board: 'Tablero', assign: 'Asignación de leads', team: 'Equipo hoy', seller: 'Ficha del vendedor', campaign: 'Ficha de campaña', stats: 'Resumen', users: 'Usuarios', settings: 'Configuración' };
+const VIEW_TITLES = { 'm-panel': 'La semana', 'm-assign': 'Asignar', 'm-team': 'Equipo', 'm-numbers': 'Números del mes', today: 'Mi día', board: 'Tablero', assign: 'Asignación de leads', team: 'Equipo hoy', whatsapp: 'WhatsApp', seller: 'Ficha del vendedor', campaign: 'Ficha de campaña', stats: 'Resumen', users: 'Usuarios', settings: 'Configuración' };
 const shortDate = (d) => new Date(d).toLocaleDateString('es-MX', { day: 'numeric', month: 'short' });
 // Guardar preferencias del navegador (pestaña del Resumen, filtros abiertos) sin fallar si no hay almacenamiento.
 const pref = {
@@ -329,6 +329,7 @@ async function start() {
   });
   document.querySelectorAll('[data-assigner]').forEach((el) => el.classList.toggle('hidden', !canAssign()));
   document.querySelectorAll('[data-sells-nav]').forEach((el) => el.classList.toggle('hidden', !sells()));
+  document.querySelectorAll('[data-wa-nav]').forEach((el) => el.classList.toggle('hidden', !waVisible()));
   if (canAssign()) $('#new-lead').classList.remove('hidden'); // quien asigna también captura leads
   $('#f-assigned').classList.toggle('hidden', state.me.role === 'vendedor');
   [state.users, state.catalog, state.waTemplates] = await Promise.all([api('/api/users'), api('/api/catalog'), api('/api/wa-templates')]);
@@ -532,7 +533,7 @@ function setView(view) {
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
   if (typeof markMobileTab === 'function') markMobileTab(view);
   document.querySelectorAll('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${view}`));
-  $('.toolbar').classList.toggle('hidden', ['users', 'settings', 'today', 'assign', 'team', 'seller', 'campaign'].includes(view) || view.startsWith('m-'));
+  $('.toolbar').classList.toggle('hidden', ['users', 'settings', 'today', 'assign', 'team', 'seller', 'campaign', 'whatsapp'].includes(view) || view.startsWith('m-'));
   $('#f-status').classList.toggle('hidden', view === 'board');
   updateMoreFiltersLabel();
   if (view !== 'board') { $('#board-alert').classList.add('hidden'); $('#board-archived')?.classList.add('hidden'); $('#board-discarded')?.classList.add('hidden'); }
@@ -580,6 +581,7 @@ async function refresh() {
   if (!state.me) return;
   updateAssignBadge();
   updateTeamBadge();
+  updateWaBadge();
   if (state.view !== 'today') updateTodayBadge();
   if (state.view === 'm-assign') return renderMAssign();
   if (state.view === 'm-team') return renderMTeam();
@@ -592,6 +594,7 @@ async function refresh() {
   if (state.view === 'team') return renderTeam();
   if (state.view === 'seller') return renderSeller();
   if (state.view === 'campaign') return renderCampaign();
+  if (state.view === 'whatsapp') return renderWhatsapp();
   // Mi día no usa los filtros: un pendiente viejo no debe esconderse por el periodo elegido.
   if (state.view === 'today') { state.leads = await api('/api/leads'); updateTodayBadge(state.leads); return renderToday(); }
   const r = await api(`/api/leads?${filterQuery()}${state.showArchived ? '' : '&board=1'}`);
@@ -2009,7 +2012,8 @@ ${tt.user_name}` : ''}`)}">
 }
 
 async function openLead(id) {
-  const [l, touches] = await Promise.all([api(`/api/leads/${id}`), api(`/api/leads/${id}/touches`)]);
+  const [l, touches, wa] = await Promise.all([api(`/api/leads/${id}`), api(`/api/leads/${id}/touches`),
+    state.company?.whatsapp ? api(`/api/leads/${id}/whatsapp`).catch(() => null) : null]);
   const ro = l.can_edit ? '' : 'disabled';
   const roOrigin = l.can_edit_origin ? '' : 'disabled';
   const sellers = state.users.filter((u) => (u.active && (u.role === 'vendedor' || u.can_sell)) || u.id === l.assigned_to);
@@ -2040,6 +2044,7 @@ async function openLead(id) {
       <span class="muted">· se quita cuando el vendedor registre el toque</span></span>${can('admin', 'gerente', 'director') ? '<button type="button" class="ghost small" id="req-clear">Quitar</button>' : ''}</p>` : ''}
     ${can('admin', 'gerente', 'director') && l.assigned_to && !l.manager_request && !['declinado'].includes(l.status)
       ? `<button type="button" class="ghost small ask-followup" id="req-ask">${icon('sparkles', 14)} Pedir seguimiento a ${esc(l.assigned_name)}</button>` : ''}
+    ${waPanel(wa, l.id)}
     ${touchesPanel(l, touches)}
     ${profileVisible(l) ? quickProfileStrip(l) : ''}
     ${apptNote(l)}
@@ -2117,6 +2122,7 @@ async function openLead(id) {
     }
   }));
   $('#reactivate')?.addEventListener('click', async () => { await reactivate(l); openLead(l.id); });
+  wireWaPanel(l.id);
   $('#take-lead')?.addEventListener('click', async () => {
     try {
       await api(`/api/users/${state.me.id}`, { method: 'PATCH', body: { can_sell: true } });
@@ -2234,6 +2240,151 @@ async function openLead(id) {
   });
 }
 
+// ---------- WhatsApp de la empresa: conversación en la ficha del lead y bandeja ----------
+// Solo si el número de la empresa está conectado (Configuración › Formulario y WhatsApp).
+const waVisible = () => Boolean(state.company?.whatsapp) && (sells() || can('admin', 'gerente', 'director', 'operador'));
+const WA_TICKS = { sent: '✓', delivered: '✓✓', read: '✓✓', failed: 'No se entregó' };
+const WA_AUTHOR = { ia: 'Asistente', sistema: 'Automático' };
+function waBubble(m) {
+  const who = m.direction === 'in' ? '' : m.author === 'asesor' ? (m.user_name || 'Asesor') : WA_AUTHOR[m.author];
+  const src = `/api/whatsapp/media/${m.id}`;
+  const mime = String(m.mime || '');
+  const media = !m.has_media ? ''
+    : mime.startsWith('image/') ? `<a href="${src}" target="_blank" rel="noopener"><img class="wa-img" src="${src}" alt="Imagen que mandó el cliente" loading="lazy"></a>`
+      : mime.startsWith('audio/') ? `<audio controls preload="none" src="${src}"></audio>`
+        : `<a href="${src}" target="_blank" rel="noopener">${icon('file', 14)} Ver archivo</a>`;
+  const body = m.body ? `<p>${esc(m.body)}</p>` : media ? '' : `<p class="muted">[${esc(m.type)}]</p>`;
+  return `<div class="wa-msg ${m.direction} ${m.author}">${who ? `<span class="wa-who">${esc(who)}</span>` : ''}${media}${body}
+    <small>${shortDate(m.created_at)} ${hhmm(m.created_at)}${m.direction === 'out' && WA_TICKS[m.status] ? ` <span class="wa-tick ${m.status}">${WA_TICKS[m.status]}</span>` : ''}</small></div>`;
+}
+function waPanel(w, leadId) {
+  if (!w?.chat) return '';
+  const c = w.chat;
+  const sub = c.ai_state === 'perfilando' ? 'el asistente está haciendo las preguntas de perfil'
+    : c.waiting_since ? `el cliente espera respuesta (${timeAgo(c.waiting_since)})` : 'mismo número para todo el equipo';
+  return `<section class="card wa-chat" id="wa-chat" data-lead="${leadId}" data-count="${w.messages.length}">
+    ${cardTitle('chat', 'var(--whatsapp)', 'WhatsApp de la empresa', sub)}
+    ${c.summary ? `<p class="wa-summary">${icon('sparkles', 14)} <span><b>Resumen del asistente:</b> ${esc(c.summary)}</span></p>` : ''}
+    <div class="wa-thread">${w.messages.map(waBubble).join('')}</div>
+    ${!w.can_send ? '' : w.window_open
+    ? `<form class="wa-reply"><textarea name="text" rows="2" maxlength="4000" placeholder="Escribe tu respuesta…" required aria-label="Respuesta por WhatsApp"></textarea>
+        <button type="submit">Enviar</button></form>
+      <p class="muted small-note">Después de contestar, registra el toque abajo como siempre.</p>`
+    : '<p class="muted small-note">Pasaron más de 24 horas desde el último mensaje del cliente: WhatsApp no deja escribirle desde aquí hasta que vuelva a escribir. Usa el botón de WhatsApp normal.</p>'}
+  </section>`;
+}
+let waPollTimer = null;
+function wireWaPanel(leadId) {
+  clearInterval(waPollTimer);
+  const panel = $('#wa-chat');
+  if (!panel) return;
+  const thread = panel.querySelector('.wa-thread');
+  thread.scrollTop = thread.scrollHeight;
+  panel.querySelector('.wa-reply')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button');
+    btn.disabled = true;
+    try {
+      await api(`/api/leads/${leadId}/whatsapp`, { method: 'POST', body: { text: e.target.elements.text.value } });
+      await reloadWaPanel(leadId, true);
+    } catch (err) { toast(err.message, 'error'); btn.disabled = false; }
+  });
+  // Mientras la ficha esté abierta, los mensajes nuevos del cliente aparecen solos.
+  waPollTimer = setInterval(() => {
+    const p = $('#wa-chat');
+    if (!p || p.dataset.lead !== String(leadId) || $('#drawer').classList.contains('hidden')) { clearInterval(waPollTimer); return; }
+    reloadWaPanel(leadId).catch(() => {});
+  }, 10000);
+}
+async function reloadWaPanel(leadId, force = false) {
+  const w = await api(`/api/leads/${leadId}/whatsapp`);
+  const p = $('#wa-chat');
+  if (!p || p.dataset.lead !== String(leadId) || (!force && Number(p.dataset.count) === w.messages.length)) return;
+  const draft = force ? '' : p.querySelector('textarea')?.value || '';
+  p.outerHTML = waPanel(w, leadId);
+  if (draft && $('#wa-chat textarea')) $('#wa-chat textarea').value = draft;
+  wireWaPanel(leadId);
+}
+
+// Bandeja: primero quien espera respuesta (el que lleva más tiempo arriba), luego lo más reciente.
+async function renderWhatsapp() {
+  const r = await api('/api/whatsapp/chats');
+  if (state.view !== 'whatsapp') return;
+  const all = can('admin', 'gerente', 'director', 'operador');
+  const waits = (c) => Boolean(c.waiting_since) && c.ai_state !== 'perfilando';
+  const chats = r.chats.sort((a, b) => waits(b) - waits(a) || (waits(a) ? a.waiting_since.localeCompare(b.waiting_since) : 0)
+    || String(b.last?.at || '').localeCompare(String(a.last?.at || '')));
+  const who = (m) => (m.author === 'cliente' ? '' : `${m.author === 'asesor' ? 'Tú/equipo' : WA_AUTHOR[m.author]}: `);
+  $('#view-whatsapp').innerHTML = `<div class="wa-inbox">
+    <p class="muted">${all ? 'Todas las conversaciones' : 'Las conversaciones de tus leads'} por el WhatsApp de la empresa. Toca una para abrir la ficha y contestar.</p>
+    ${chats.map((c) => `<button type="button" class="card wa-row" data-open="${c.lead_id}">
+      <span class="avatar" aria-hidden="true">${esc(initials(c.lead_name))}</span>
+      <span class="wa-row-main"><b>${esc(c.lead_name)}</b>
+        <span class="muted small wa-last">${c.last ? `${esc(who(c.last))}${esc((c.last.body || `[${c.last.type}]`).slice(0, 120))}` : ''}</span>
+        <span class="wa-row-tags">${c.ai_state === 'perfilando' ? '<span class="touch-badge today">Asistente preguntando</span>'
+    : waits(c) ? `<span class="touch-badge late">Espera respuesta · ${esc(timeAgo(c.waiting_since).replace(/^hace /, ''))}</span>` : ''}
+          ${c.window_open ? '' : '<span class="touch-badge">Ventana de 24 h cerrada</span>'}
+          ${all ? `<span class="muted small">${c.assigned_name ? esc(c.assigned_name) : 'Sin asignar'}</span>` : ''}</span></span>
+      <small class="muted">${c.last ? esc(timeAgo(c.last.at)) : ''}</small></button>`).join('')
+    || `<div class="card empty-today">${icon('chat', 28)}<h3>Sin conversaciones</h3><p class="muted">Cuando un cliente escriba al WhatsApp de la empresa, aparece aquí.</p></div>`}
+  </div>`;
+  $('#view-whatsapp').querySelectorAll('[data-open]').forEach((b) => b.addEventListener('click', () => openLead(b.dataset.open)));
+  clearTimeout(state.waInboxTimer);
+  state.waInboxTimer = setTimeout(() => { if (state.view === 'whatsapp') renderWhatsapp().catch(() => {}); }, 30000);
+}
+// Cuántos clientes esperan respuesta, en la pestaña (no hay notificación por cada mensaje: solo cuando llega un lead).
+async function updateWaBadge() {
+  if (!waVisible()) return;
+  try {
+    const r = await api('/api/whatsapp/chats');
+    const n = r.chats.filter((c) => c.waiting_since && c.ai_state !== 'perfilando' && (c.assigned_to === state.me.id || !sells() || can('admin', 'gerente'))).length;
+    const text = n ? `WhatsApp (${n})` : 'WhatsApp';
+    document.querySelectorAll('[data-view=whatsapp]').forEach((b) => { b.textContent = text; });
+    document.querySelectorAll('#mbar [data-mview=whatsapp] span').forEach((b) => { b.textContent = text; });
+  } catch { /* sin conexión: se intenta en la siguiente vuelta */ }
+}
+
+function waSettingsCard(w) {
+  return `<div class="card" id="wa-connect">
+    ${cardTitle('chat', 'var(--whatsapp)', 'WhatsApp de la empresa y asistente', w.connected ? `conectado${w.ai_on ? ' · con asistente' : ' · sin asistente'}` : 'sin conectar')}
+    <p class="muted">Conecta el número de ventas de la empresa con la API oficial de WhatsApp (Meta). Lo que escriban los clientes entra como lead, el asistente saluda y hace las preguntas de perfil de tu giro, y luego se asigna como siempre. El vendedor contesta desde la ficha del lead, por el mismo número. Sin asistente, se manda la bienvenida y se asigna de una vez.</p>
+    <ol class="muted small-note wa-steps">
+      <li>En developers.facebook.com, en tu app con WhatsApp, copia el <b>identificador del número de teléfono</b>, un <b>token de acceso permanente</b> (de un usuario del sistema) y la <b>clave secreta de la app</b> (Configuración de la app › Básica).</li>
+      <li>En WhatsApp › Configuración › Webhook pega esta dirección y el token de verificación, y suscríbete a <b>messages</b>.</li>
+    </ol>
+    <label>Dirección del webhook</label>${copyField(w.webhook_url)}
+    <label>Token de verificación</label>${copyField(w.verify_token)}
+    <form id="wa-connect-form">
+      <div class="row"><label>Identificador del número<input name="phone_id" value="${esc(w.phone_id)}" inputmode="numeric" placeholder="Ej. 123456789012345"></label>
+        <label>Número visible (para los enlaces)<input name="display_phone" value="${esc(w.display_phone)}" placeholder="+52 55 1234 5678"></label></div>
+      <div class="row"><label>Token de acceso<input name="token" type="password" autocomplete="off" placeholder="${w.has_token ? 'Guardado · escribe otro para cambiarlo' : 'Pégalo aquí'}"></label>
+        <label>Clave secreta de la app<input name="app_secret" type="password" autocomplete="off" placeholder="${w.has_app_secret ? 'Guardada · escribe otra para cambiarla' : 'Pégala aquí'}"></label></div>
+      <h4>Asistente de IA</h4>
+      <div class="row"><label>Proveedor<select name="ai_provider"><option value="">Sin asistente</option>${w.providers.map((p) => `<option value="${p.key}" ${p.key === w.ai_provider ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+        <label>Clave de la API<input name="ai_key" type="password" autocomplete="off" placeholder="${w.has_ai_key ? 'Guardada · escribe otra para cambiarla' : 'Pégala aquí'}"></label></div>
+      <div class="row"><label>Nombre del asistente<input name="assistant" value="${esc(w.assistant)}" maxlength="80" placeholder="Ej. Sofía de ${esc(state.company.name || 'tu empresa')}"></label>
+        <label>Modelo <span class="muted small">(opcional)</span><input name="ai_model" value="${esc(w.ai_model)}" maxlength="80" placeholder="${esc(w.providers.find((p) => p.key === w.ai_provider)?.model || 'el de fábrica')}"></label></div>
+      <label>Bienvenida <span class="muted small">(cuando no hay asistente o no responde; {empresa} se reemplaza)</span>
+        <textarea name="welcome" rows="2" maxlength="1000" placeholder="${esc(w.default_welcome)}">${esc(w.welcome)}</textarea></label>
+      <p class="muted small-note">Antes de usar el plan gratuito de un proveedor de IA, revisa en sus términos si usa las conversaciones para entrenar sus modelos y menciónalo en tu aviso de privacidad.</p>
+      <button type="submit">Guardar</button>
+    </form>
+  </div>`;
+}
+// Un enlace por producto para los anuncios: el mensaje ya trae el producto, así el lead entra con su producto de interés.
+function waLinksCard(w) {
+  const n = F.waNumber(w.display_phone);
+  if (!w.connected || !n) return '';
+  const link = (text) => `https://wa.me/${n}?text=${encodeURIComponent(text)}`;
+  const products = state.catalog.producto.filter((i) => i.active);
+  return `<div class="card">
+    ${cardTitle('megaphone', 'var(--whatsapp)', 'Enlaces de WhatsApp para tus anuncios')}
+    <p class="muted">Pon el enlace del producto en su anuncio. El cliente abre WhatsApp con el mensaje ya escrito y el lead entra con su producto de interés.</p>
+    ${products.map((p) => `<label>${esc(p.name)}</label>${copyField(link(`Hola, me interesa ${p.name}`))}`).join('')}
+    <label>General</label>${copyField(link('Hola, quiero información'))}
+  </div>`;
+}
+
 async function openNewLead() {
   let pick = '';
   if (canAssign()) {
@@ -2347,7 +2498,7 @@ async function renderTeam() {
   // Avisos: contactos que llegaron de nuevo (se quedan con su asesor) y posibles duplicados por nombre.
   const notes = manages() ? await api('/api/notifications').catch(() => null) : null;
   const shown = notes ? notes.items.filter((n) => !n.seen_at || Date.now() - new Date(n.created_at) < 7 * 864e5).slice(0, 8) : [];
-  const NOTE_ICON = { duplicado: 'chat', posible: 'target', cliente: 'check' };
+  const NOTE_ICON = { duplicado: 'chat', posible: 'target', cliente: 'check', whatsapp: 'clock' };
   const notesCard = shown.length ? `<section class="card team-notes compact-list" id="team-notes">${cardTitle('sparkles', 'var(--declinado)', 'Avisos', notes.unseen ? `${notes.unseen} sin ver · los repetidos se quedan con su asesor` : 'contactos repetidos')}
     ${shown.map((n) => `<div class="note-line ${n.seen_at ? 'seen' : ''}"><span class="note-ico">${icon(NOTE_ICON[n.kind] || 'sparkles', 15)}</span>
       <span class="note-text">${esc(n.text)}<small>${timeAgo(n.created_at)}</small></span>
@@ -3052,6 +3203,7 @@ async function renderSettings() {
         <button type="submit">Guardar mensajes</button>
       </form>
     </div>
+    ${s.whatsapp ? waSettingsCard(s.whatsapp) + waLinksCard(s.whatsapp) : ''}
     </div>
     <div ${g('listas')}>
     <div class="lists">
@@ -3134,6 +3286,17 @@ async function renderSettings() {
       if (f.elements.budget.value) await api(`/api/catalog/${id}/budgets`, { method: 'PUT', body: { month: monthKey(0), amount: f.elements.budget.value } });
       await reloadCatalog();
       toast(`Campaña "${name}" agregada`, 'ok');
+    } catch (err) { toast(err.message, 'error'); }
+  });
+  $('#wa-connect-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const body = Object.fromEntries([...new FormData(e.target)].filter(([k, v]) => !['token', 'app_secret', 'ai_key'].includes(k) || String(v).trim()));
+    try {
+      await api('/api/settings', { method: 'PATCH', body: { whatsapp: body } });
+      applyCompany(await api('/api/company'));
+      document.querySelectorAll('[data-wa-nav]').forEach((el) => el.classList.toggle('hidden', !waVisible()));
+      toast(state.company.whatsapp ? 'WhatsApp conectado' : 'Guardado. Falta el identificador del número, el token o la clave secreta para conectarlo.', state.company.whatsapp ? 'ok' : '');
+      renderSettings();
     } catch (err) { toast(err.message, 'error'); }
   });
   $('#wa-form').addEventListener('submit', async (e) => {

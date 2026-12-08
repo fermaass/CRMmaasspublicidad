@@ -16,20 +16,24 @@ La especificación completa está en `docs/modulo-whatsapp-ia.md`. Esa especific
 | `tiene_enganche`, `monto_enganche` | `down_payment` |
 | `plazo_compra` | `start_window` (`mes`, `trimestre`, `despues`). Si hacen falta más opciones, amplía esta columna en vez de crear otra |
 | `origen` | `source` + `channel_id` + `campaign` |
-| `propiedad` | `catalog_items` de tipo producto (hoy solo `name` y `budget`): ahí se agregan código, precio, zona y demás |
+| `propiedad` | `catalog_items` de tipo producto (hoy `name` y `price`; el asistente detecta el producto por su nombre en el mensaje): ahí se agregarían zona, recámaras y demás |
 | notificación al asesor | `src/push.js` (Web Push) y los avisos de `notify()` en `src/leads.js` |
 | asignación round-robin | `autoAssign` en `src/leads.js` |
 | horario de atención | setting `work_hours` (`businessMinutes` en `followup.js`) |
 | tiempo sin respuesta del asesor | el SLA actual es de 15 minutos hábiles (`SLA_MINUTES`) |
-| scheduler | no hay; el único `setInterval` es el respaldo en `src/server.js` |
-| storage de archivos | no hay; todo está en SQLite |
+| scheduler | `setInterval` en el arranque de `src/server.js` (respaldo y la revisión de WhatsApp) |
+| storage de archivos | no hay; todo está en SQLite (los archivos de WhatsApp se piden a Meta al momento) |
 
-### Decisiones abiertas (preguntarle al dueño antes de construir)
+### Cómo quedó acoplado (fase 1, en `src/whatsapp.js`)
 
-1. **Multi-empresa.** Hoy cada instalación es una sola empresa: una base de datos, con la configuración en `settings`. La especificación pide `inmobiliaria_id` en todo y un webhook compartido que se enruta por `phone_number_id`. Hay dos caminos: seguir con una instalación por inmobiliaria (la configuración de WhatsApp va en `settings`, sin `inmobiliaria_id`) o convertir el CRM entero a multi-empresa, que toca todas las tablas y rutas.
-2. **Reasignación automática.** La regla vigente del dueño es que solo el gerente cambia el asesor de un lead y que todo queda en el historial. La regla de rescate (reasignar a los 10 minutos) es una excepción hecha por el sistema: tiene que quedar registrada en el historial del lead. También hay que decidir si cuentan 10 minutos naturales o los 15 hábiles del SLA actual.
-3. **Clasificación 🔥🟡🔵.** No existe. Ya existe "cumple perfil" (`reQualifies`). Hay que decidir si la clasificación convive con eso o lo reemplaza.
-4. **Datos del cliente en el LLM gratuito.** Revisar los términos del plan gratuito del proveedor antes de mandarle conversaciones reales; el uso de datos para entrenamiento puede cambiar entre el plan gratuito y el de pago. Verificarlo, no suponerlo.
+1. **Una instalación por empresa.** La conexión de WhatsApp y del asistente va en `settings` (Configuración › Formulario y WhatsApp). No hay `inmobiliaria_id`. Los secretos (token, clave secreta de la app, clave de IA) nunca se mandan al navegador.
+2. **Sin reasignación automática.** Si el vendedor no contesta en el SLA de siempre (15 min hábiles, contados desde la asignación), se avisa al gerente en Equipo hoy y a su celular (`tick()`, cada minuto). Cambiar de asesor lo sigue decidiendo el gerente y queda en el historial.
+3. **Sin 🔥🟡🔵.** El asistente solo llena las preguntas de perfil del giro (bienes raíces: `credit_types`, `credit_status`, `budget_amount`, `down_payment`, `start_window`; otros giros: el perfil rápido). No mueve la etapa ni marca "contestó"; eso lo hace el vendedor con sus toques. No pisa lo que el vendedor ya capturó.
+4. **IA gratuita:** Gemini o Groq, a elegir en Configuración; con `config.llm` se cambia en pruebas. Pendiente que el dueño revise los términos de uso de datos del plan gratuito.
+5. **Archivos** (fotos, audios, documentos): no se guardan; se piden a Meta al abrirlos (`/api/whatsapp/media/:id`).
+6. **Notificaciones:** se mantiene la regla del dueño (solo cuando llega un lead). Los mensajes nuevos se ven en la pestaña WhatsApp con contador.
+
+Pendiente para fases siguientes: plantillas fuera de la ventana de 24 h, enviar archivos desde la bandeja, alerta de ventana por cerrar, asistente que siga contestando dudas después del perfilado, tablero del supervisor.
 
 ### Reglas del proyecto que aplican también a este módulo
 

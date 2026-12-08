@@ -11,7 +11,7 @@ const pick = (body, ...keys) => {
 // Límite por IP del formulario público: un visitante real manda uno o dos; un bot manda cientos.
 const FORM_MAX = 20; const FORM_WINDOW_MS = 10 * 60e3;
 
-function webhooksRouter(db) {
+function webhooksRouter(db, { wa } = {}) {
   const router = transactionalRoutes(express.Router(), db);
   const hits = new Map();
   const tooMany = (ip) => {
@@ -77,6 +77,20 @@ function webhooksRouter(db) {
     } catch (err) {
       res.status(400).json({ error: err.message });
     }
+  });
+
+  // WhatsApp de la empresa (API oficial de Meta). GET: Meta comprueba la dirección con el token de verificación.
+  // POST: mensajes y avisos de entrega. Se guarda todo aquí mismo y se responde rápido; el asistente contesta después.
+  router.get('/whatsapp', (req, res) => {
+    const challenge = wa?.verify(req.query);
+    if (challenge == null) return res.sendStatus(403);
+    res.type('text').send(challenge);
+  });
+  router.post('/whatsapp', (req, res) => {
+    if (!wa || !wa.validSignature(req.rawBody, req.get('x-hub-signature-256'))) return res.sendStatus(401);
+    const todo = wa.receive(req.body);
+    res.sendStatus(200);
+    setImmediate(() => wa.after(todo));
   });
 
   return router;

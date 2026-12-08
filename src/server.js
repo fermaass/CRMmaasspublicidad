@@ -9,6 +9,7 @@ const auth = require('./auth');
 const { ingestLead, addEvent, resolveStatusProfile, now, campaignName, autoAssign, workload, suggestSeller, balanceUnassigned, releaseLeads } = require('./leads');
 const { webhooksRouter } = require('./webhooks');
 const { setupPush } = require('./push');
+const { setupWhatsapp } = require('./whatsapp');
 const xlsx = require('./xlsx');
 const { offsiteConfig, uploadBackup } = require('./offsite');
 const STARTED_AT = new Date().toISOString();
@@ -192,10 +193,15 @@ function createApp({ db, config }) {
   app.use(express.urlencoded({ extended: false }));
 
   // Notificaciones al celular: a quien le llega un lead (y, si llega sin vendedor, a quienes asignan).
-  const push = setupPush(db, config.pushSender ? { send: config.pushSender } : {});
-  db.onAssign = push.leadAssigned;
+  // WhatsApp de la empresa con asistente de IA (va antes que las notificaciones: estas incluyen el resumen del asistente).
+  let push = null;
+  const wa = setupWhatsapp(db, { ...(config.waApi ? { api: config.waApi } : {}), ...(config.llm ? { llm: config.llm } : {}),
+    ...(config.aiDelayMs !== undefined ? { aiDelayMs: config.aiDelayMs } : {}), push: { sendTo: (...a) => push.sendTo(...a) } });
+  push = setupPush(db, config.pushSender ? { send: config.pushSender } : {});
+  db.onAssign = (...a) => { push.leadAssigned(...a); wa.leadAssigned(...a); };
   db.onUnassigned = push.leadUnassigned;
-  app.use('/webhooks', webhooksRouter(db));
+  app.locals.wa = wa;
+  app.use('/webhooks', webhooksRouter(db, { wa }));
 
   app.use(auth.authMiddleware(db));
   // Las rutas de la API que modifican datos solo aceptan JSON: junto con la cookie SameSite
@@ -326,7 +332,8 @@ function createApp({ db, config }) {
   const company = () => ({ name: getSetting(db, 'company_name') || '', logo: getSetting(db, 'company_logo') || '',
     term: getSetting(db, 'service_term') || 'campana', renewals: getSetting(db, 'renewals') !== '0',
     industry: getSetting(db, 'industry') || 'general', appointments: getSetting(db, 'appointments') === '1',
-    work_hours: parseHours(getSetting(db, 'work_hours')) || DEFAULT_HOURS, captcha_site_key: config.turnstileSiteKey || '' });
+    work_hours: parseHours(getSetting(db, 'work_hours')) || DEFAULT_HOURS, captcha_site_key: config.turnstileSiteKey || '',
+    whatsapp: wa.connected() });
   app.get('/api/company', (req, res) => res.json(company()));
   app.patch('/api/company', auth.requireRole('admin'), (req, res) => {
     let b = req.body || {};
@@ -414,6 +421,7 @@ function createApp({ db, config }) {
       form_url: `${base}/webhooks/form`,
       form_api_key: getSetting(db, 'form_api_key'),
       wa_templates: waTemplates(),
+      whatsapp: wa.settingsView(base),
     });
   });
 
@@ -435,6 +443,9 @@ function createApp({ db, config }) {
       setSetting(db, 'wa_templates', JSON.stringify({ ...waTemplates(), ...clean }));
     }
     if (b.regenerate_form_key) setSetting(db, 'form_api_key', require('node:crypto').randomBytes(18).toString('base64url'));
+    if (b.whatsapp && typeof b.whatsapp === 'object') {
+      try { wa.saveSettings(b.whatsapp); } catch (err) { return res.status(400).json({ error: err.message }); }
+    }
     res.json({ ok: true });
   });
 
@@ -903,6 +914,61 @@ function createApp({ db, config }) {
   app.post('/api/push/test', auth.requireUser, async (req, res) => {
     const sent = await push.sendTo(req.user.id, { title: 'Notificaciones activadas', body: 'Así te avisaremos cuando te llegue un lead.', url: '/' });
     res.json({ sent });
+  });
+
+  // ---------- WhatsApp de la empresa ----------
+  // El vendedor ve las conversaciones de sus leads; Administrador, Gerente, Director y Asignador ven todas.
+  // Contestan el vendedor dueño del lead y el gerente (o el administrador).
+  const canWaSend = (user, lead) => MANAGERS.includes(user.role) || (Boolean(user.sells) && lead.assigned_to === user.id);
+  const waChatOfLead = (leadId) => db.prepare('SELECT * FROM wa_chats WHERE lead_id = ?').get(leadId);
+  app.get('/api/whatsapp/chats', auth.requireUser, (req, res) => {
+    const mine = !VIEWERS.includes(req.user.role);
+    const rows = db.prepare(`SELECT c.id, c.lead_id, c.ai_state, c.summary, c.last_in_at, c.last_out_at, c.waiting_since,
+        COALESCE(l.name, c.name, l.phone) AS lead_name, l.status, l.assigned_to, u.name AS assigned_name,
+        (SELECT json_object('author', m.author, 'body', m.body, 'type', m.type, 'at', m.created_at) FROM wa_messages m WHERE m.chat_id = c.id ORDER BY m.id DESC LIMIT 1) AS last
+      FROM wa_chats c JOIN leads l ON l.id = c.lead_id LEFT JOIN users u ON u.id = l.assigned_to
+      ${mine ? 'WHERE l.assigned_to = ?' : ''} ORDER BY COALESCE(c.last_in_at, c.created_at) DESC LIMIT 300`).all(...(mine ? [req.user.id] : []));
+    res.json({ connected: wa.connected(), chats: rows.map((r) => ({ ...r, last: r.last ? JSON.parse(r.last) : null, window_open: wa.windowOpen(r) })) });
+  });
+  app.get('/api/leads/:id/whatsapp', auth.requireUser, (req, res) => {
+    const lead = getLead(req, Number(req.params.id));
+    if (!lead) return res.status(404).json({ error: 'No existe' });
+    const chat = waChatOfLead(lead.id);
+    if (!chat) return res.json({ chat: null, connected: wa.connected() });
+    const messages = db.prepare(`SELECT m.id, m.direction, m.author, m.type, m.body, m.media_id IS NOT NULL AS has_media, m.mime, m.status, m.created_at,
+        u.name AS user_name FROM wa_messages m LEFT JOIN users u ON u.id = m.user_id WHERE m.chat_id = ? ORDER BY m.id`).all(chat.id);
+    res.json({ connected: wa.connected(), chat: { id: chat.id, ai_state: chat.ai_state, summary: chat.summary, waiting_since: chat.waiting_since },
+      messages, window_open: wa.windowOpen(chat), can_send: canWaSend(req.user, lead) && wa.connected() });
+  });
+  app.post('/api/leads/:id/whatsapp', auth.requireUser, async (req, res) => {
+    const lead = getLead(req, Number(req.params.id));
+    if (!lead) return res.status(404).json({ error: 'No existe' });
+    if (!canWaSend(req.user, lead)) return res.status(403).json({ error: 'Le contesta el vendedor que atiende el lead (o el gerente)' });
+    const chat = waChatOfLead(lead.id);
+    const text = String(req.body?.text || '').trim().slice(0, 4000);
+    if (!chat) return res.status(404).json({ error: 'Este lead no tiene conversación de WhatsApp' });
+    if (!text) return res.status(400).json({ error: 'Escribe el mensaje' });
+    if (!wa.connected()) return res.status(409).json({ error: 'El WhatsApp de la empresa no está conectado' });
+    if (!wa.windowOpen(chat)) {
+      return res.status(409).json({ error: 'Pasaron más de 24 horas desde el último mensaje del cliente: WhatsApp no deja escribirle desde aquí hasta que vuelva a escribir. Usa el botón de WhatsApp normal.' });
+    }
+    try {
+      await wa.sendText(chat.id, text, 'asesor', req.user.id);
+    } catch (err) {
+      return res.status(502).json({ error: `WhatsApp no aceptó el mensaje: ${err.message}` });
+    }
+    res.status(201).json({ ok: true });
+  });
+  // Fotos, audios y documentos: se piden a WhatsApp al momento (no se guardan en el servidor).
+  app.get('/api/whatsapp/media/:id', auth.requireUser, async (req, res) => {
+    const m = db.prepare('SELECT m.media_id, m.mime, c.lead_id FROM wa_messages m JOIN wa_chats c ON c.id = m.chat_id WHERE m.id = ?').get(Number(req.params.id));
+    if (!m?.media_id || !getLead(req, m.lead_id)) return res.status(404).json({ error: 'No existe' });
+    try {
+      const file = await wa.media(m.media_id);
+      res.set({ 'Content-Type': file.mime, 'Cache-Control': 'private, max-age=86400', 'Content-Disposition': 'inline' }).send(file.buffer);
+    } catch (err) {
+      res.status(502).json({ error: `WhatsApp no entregó el archivo: ${err.message}` });
+    }
   });
 
   // Avisos para el gerente: contactos repetidos y posibles duplicados. Se marcan como vistos de una vez.
@@ -1954,7 +2020,10 @@ if (require.main === module && process.env.PANEL_INSTANCES) {
   };
   backup();
   const timer = setInterval(backup, 6 * 3600e3); timer.unref();
-  const server = createApp({ db, config }).listen(config.port, () => console.log(`CRM en http://localhost:${config.port}`));
+  const app = createApp({ db, config });
+  // WhatsApp: cada minuto se revisa si algún cliente lleva más del tiempo de respuesta sin que le contesten.
+  const waTimer = setInterval(() => { try { app.locals.wa.tick(); } catch (err) { console.error('WhatsApp (revisión):', err.message); } }, 60e3); waTimer.unref();
+  const server = app.listen(config.port, () => console.log(`CRM en http://localhost:${config.port}`));
   // Apagado ordenado (Railway manda SIGTERM al actualizar): termina las peticiones en curso y cierra la base limpia.
   const shutdown = (signal) => {
     console.log(`${signal}: cerrando…`);
